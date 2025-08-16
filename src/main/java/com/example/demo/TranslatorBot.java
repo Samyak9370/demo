@@ -1,5 +1,16 @@
 package com.example.demo;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.springframework.stereotype.Component;
+import org.telegram.telegrambots.bots.TelegramLongPollingBot;
+import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
+import org.telegram.telegrambots.meta.api.objects.Update;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.ReplyKeyboardMarkup;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.KeyboardButton;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.KeyboardRow;
+import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
+
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -12,35 +23,24 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import org.json.JSONArray;
-import org.telegram.telegrambots.bots.TelegramLongPollingBot;
-import org.telegram.telegrambots.meta.TelegramBotsApi;
-import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
-import org.telegram.telegrambots.meta.api.objects.Update;
-import org.telegram.telegrambots.meta.api.objects.replykeyboard.ReplyKeyboardMarkup;
-import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.KeyboardButton;
-import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.KeyboardRow;
-import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
-import org.telegram.telegrambots.updatesreceivers.DefaultBotSession;
-
+@Component // Make this class a Spring component
 public class TranslatorBot extends TelegramLongPollingBot {
 
     // --- Configuration ---
-    private static final String BOT_TOKEN = "8085287458:AAHnAj-MqPh45WWL8zmR1XNRTyuQgTHf0i4";
     private static final String BOT_USERNAME = "WortPilotBot";
 
     // Maps to store the state and original text for each user's conversation
     private final Map<Long, String> userState = new HashMap<>();
     private final Map<Long, String> userOriginalText = new HashMap<>();
 
-    @Override
-    public String getBotUsername() {
-        return BOT_USERNAME;
+    // Constructor to pass the token to the superclass
+    public TranslatorBot() {
+        super("8085287458:AAHnAj-MqPh45WWL8zmR1XNRTyuQgTHf0i4");
     }
 
     @Override
-    public String getBotToken() {
-        return BOT_TOKEN;
+    public String getBotUsername() {
+        return BOT_USERNAME;
     }
 
     /**
@@ -74,19 +74,20 @@ public class TranslatorBot extends TelegramLongPollingBot {
      * and sends the appropriate translation options.
      */
     private void handleInitialText(long chatId, String text) {
-        String detectedLang = detectLanguage(text);
+        try {
+            String detectedLang = detectLanguage(text);
 
-        if (detectedLang.equals("unknown")) {
-            sendMessage(chatId, "Sorry, I could not detect the language. Please try sending text in English, German, or Arabic.");
-            return;
+            // Store the user's text and set their state
+            userOriginalText.put(chatId, text);
+            userState.put(chatId, "AWAITING_DIRECTION_CHOICE");
+
+            // Send the keyboard with relevant options
+            sendTranslationOptionsKeyboard(chatId, detectedLang);
+
+        } catch (IOException | InterruptedException e) {
+            e.printStackTrace();
+            sendMessage(chatId, "Sorry, I could not detect the language. Please try again.");
         }
-
-        // Store the user's text and set their state
-        userOriginalText.put(chatId, text);
-        userState.put(chatId, "AWAITING_DIRECTION_CHOICE");
-
-        // Send the keyboard with relevant options
-        sendTranslationOptionsKeyboard(chatId, detectedLang);
     }
 
     /**
@@ -145,30 +146,44 @@ public class TranslatorBot extends TelegramLongPollingBot {
     private void sendTranslationOptionsKeyboard(long chatId, String detectedLanguage) {
         SendMessage message = new SendMessage();
         message.setChatId(chatId);
-        message.setText("Language detected: " + detectedLanguage.toUpperCase() + ". Please choose a translation direction:");
-
+        
         ReplyKeyboardMarkup keyboardMarkup = new ReplyKeyboardMarkup();
         List<KeyboardRow> keyboard = new ArrayList<>();
         KeyboardRow row = new KeyboardRow();
+        boolean optionsAvailable = true;
 
         switch (detectedLanguage) {
             case "en":
+                message.setText("Language detected: English. Please choose a translation direction:");
                 row.add(new KeyboardButton("English → German"));
                 row.add(new KeyboardButton("English → Arabic"));
                 break;
             case "de":
+                message.setText("Language detected: German. Please choose a translation direction:");
                 row.add(new KeyboardButton("German → English"));
                 break;
             case "ar":
+                message.setText("Language detected: Arabic. Please choose a translation direction:");
                 row.add(new KeyboardButton("Arabic → English"));
+                break;
+            default:
+                message.setText("Sorry, I can only translate between English, German, and Arabic.");
+                optionsAvailable = false;
                 break;
         }
 
-        keyboard.add(row);
-        keyboardMarkup.setKeyboard(keyboard);
-        keyboardMarkup.setResizeKeyboard(true);
-        keyboardMarkup.setOneTimeKeyboard(true);
-        message.setReplyMarkup(keyboardMarkup);
+        if (optionsAvailable) {
+            keyboard.add(row);
+            keyboardMarkup.setKeyboard(keyboard);
+            keyboardMarkup.setResizeKeyboard(true);
+            keyboardMarkup.setOneTimeKeyboard(true);
+            message.setReplyMarkup(keyboardMarkup);
+        } else {
+             // Reset state if the detected language is not supported
+            userState.remove(chatId);
+            userOriginalText.remove(chatId);
+        }
+
 
         try {
             execute(message);
@@ -192,26 +207,30 @@ public class TranslatorBot extends TelegramLongPollingBot {
     }
 
     /**
-     * A simple language detection method based on character sets.
+     * A helper method to call the Google Translate endpoint to detect language.
      */
-    private String detectLanguage(String text) {
-        // Check for Arabic characters
-        for (char c : text.toCharArray()) {
-            if (Character.UnicodeBlock.of(c) == Character.UnicodeBlock.ARABIC) {
-                return "ar";
-            }
+    private String detectLanguage(String text) throws IOException, InterruptedException {
+        String encodedText = URLEncoder.encode(text, StandardCharsets.UTF_8);
+        // We can set any target language for detection, "en" is a safe default.
+        String urlStr = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" + encodedText;
+
+        HttpClient client = HttpClient.newHttpClient();
+        HttpRequest request = HttpRequest.newBuilder().uri(URI.create(urlStr)).build();
+        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+
+        try {
+            JSONArray jsonResponse = new JSONArray(response.body());
+            // The detected language code is the 3rd element in the main array (index 2)
+            return jsonResponse.getString(2);
+        } catch (JSONException e) {
+            System.err.println("Could not parse language detection response: " + response.body());
+            return "unknown";
         }
-        // Check for German-specific characters
-        if (text.matches(".*[äöüÄÖÜß].*")) {
-            return "de";
-        }
-        // Assume English otherwise (this is a simplification)
-        return "en";
     }
 
 
     /**
-     * A helper method to call the Google Translate endpoint.
+     * A helper method to call the Google Translate endpoint for translation.
      */
     private String translate(String sourceLang, String targetLang, String text) throws IOException, InterruptedException {
         String encodedText = URLEncoder.encode(text, StandardCharsets.UTF_8);
@@ -230,18 +249,5 @@ public class TranslatorBot extends TelegramLongPollingBot {
             translatedText.append(translationArray.getString(0));
         }
         return translatedText.toString();
-    }
-
-    /**
-     * Main method to start the bot.
-     */
-    public static void main(String[] args) {
-        try {
-            TelegramBotsApi botsApi = new TelegramBotsApi(DefaultBotSession.class);
-            botsApi.registerBot(new TranslatorBot());
-            System.out.println("Bot started and is polling for messages...");
-        } catch (TelegramApiException e) {
-            e.printStackTrace();
-        }
     }
 }
